@@ -4,6 +4,7 @@ use derive_getters::Dissolve;
 use num::Signed;
 use oat_rust::algebra::chain_complexes::ChainComplex;
 use oat_rust::algebra::matrices::operations::umatch::row_major::{self, Umatch};
+use oat_rust::algebra::matrices::types::packet::MatrixAlgebraPacket;
 use oat_rust::algebra::matrices::types::transpose::OrderAntiTranspose;
 use oat_rust::algebra::matrices::types::two_type::TwoTypeMatrix;
 use oat_rust::topology::simplicial::boundary;
@@ -47,7 +48,7 @@ use itertools::{Diff, Itertools};
 use num::rational::Ratio;
 use num::Zero;
 use ordered_float::OrderedFloat;
-use sprs::{CsMatBase, TriMatBase};
+use sprs::{CsMat, CsMatBase, TriMatBase};
 
 
 use rand_distr::{Distribution, Normal, NormalError};
@@ -3442,6 +3443,7 @@ impl ChangeOfBasisMatrixInverse{
 ///   this is because we regard missing entries as having infinite value, rather than zero.
 /// - there exists an `i` such that entry `[i,i]` is strictly greater than some other entry in row `i`
 #[pyclass(name = "BoundaryMatrixDecomposition")]
+#[derive(Clone)]
 pub struct DifferentialUmatchVietorisRipsPython{
     differential_umatch:    
                             Arc< DifferentialUmatch<
@@ -5146,6 +5148,242 @@ impl DifferentialUmatchVietorisRipsPython{
 
 
 
+
+
+
+
+
+
+
+    /// Computes the kernel persistence of a pair X -> Y, where X and Y are Vietoris-Rips complexes
+    /// on the same vertex set.
+    /// For now, it is best if X and Y have the same underlying dissimilarity graph, and the weights
+    /// of the dissimilarity graph of Y are element-wise ≤ the weights of the dissimilarity graph of X.
+    pub fn kernel_persistence< 'py >( 
+        & self, 
+        target_complex:  DifferentialUmatchVietorisRipsPython,
+        py: Python<'py>,
+    ) 
+    -> PyResult<Bound< 'py, PyAny>>
+    {
+
+        let source_asymmetic_umatch = self.differential_umatch.asymmetric_umatch();
+        let target_asymmetric_umatch = target_complex.differential_umatch.asymmetric_umatch();
+
+        let source_boundary_matrix = self.differential_umatch.boundary_matrix();
+        let target_boundary_matrix = target_complex.differential_umatch.boundary_matrix();
+
+        let source_differential_umatch = self.differential_umatch.clone();
+        let target_differential_umatch = target_complex.differential_umatch.clone();
+
+        // the indices of the nonzero columns of the generalized matching matrix
+        let target_matched_column_indices = target_asymmetric_umatch
+            .generalized_matching_matrix_ref()
+            .matched_column_indices_in_sequence()
+            .iter()
+            .cloned()
+            .sorted()
+            .collect_vec(); 
+        let source_unmatched_column_indices = source_differential_umatch.cycle_space_indices();
+        let source_unmatched_column_indices_with_target_space_weights = source_unmatched_column_indices
+            .iter()
+            .map(|s| {
+                target_boundary_matrix
+                    .add_filtration_value_to_simplex( &s.vertices())
+                    .unwrap()
+            })
+            .collect_vec();        
+
+        
+        // write a submatrix of the target boundary matrix to CSR format (wrapped in an object that reindexes row/columns)
+        let target_boundary_matrix_slice = csr_for_submatrix(
+            target_boundary_matrix,
+            source_unmatched_column_indices_with_target_space_weights.clone(), // row indices 
+            target_matched_column_indices.clone(), // column indices
+        ).map_err(|(bad_row, bad_col)| {
+            PyTypeError::new_err(format!(
+                "Failed to extract target boundary submatrix. Invalid row index: {:?}; invalid column index: {:?}.",
+                bad_row,
+                bad_col
+            ))
+        })?;
+
+        // wrap the inner usize-indexed CSR matrix in a MatrixAlgebraPacket
+        let target_boundary_matrix_slice_usize_indices = MatrixAlgebraPacket::with_default_order(
+            Arc::new(target_boundary_matrix_slice), 
+            source_boundary_matrix.ring_operator(),
+        );
+
+        // perform sanity check that number of submatrix rows equals number of source unmatched columns,
+        // and that number of submatrix columns equals number of target matched columns
+        let num_submatrix_rows = target_boundary_matrix_slice_usize_indices.matrix_ref().rows();
+        let num_submatrix_cols = target_boundary_matrix_slice_usize_indices.matrix_ref().cols();
+        assert_eq!(num_submatrix_rows, source_unmatched_column_indices_with_target_space_weights.len());
+        assert_eq!(num_submatrix_cols, target_matched_column_indices.len());
+
+        // perform umatch on the submatrix
+        let num_submatrix_rows = source_unmatched_column_indices_with_target_space_weights.len();
+        let num_submatrix_cols = target_matched_column_indices.len();
+
+        let submatrix_umatch = Umatch::new(
+            target_boundary_matrix_slice_usize_indices.clone(),
+            (0 .. num_submatrix_rows).rev(), // reverse order
+        );
+
+
+        // get the birth-death pairs for nonempty finite bars
+        // - this creates a list of tuples (source_simplex, target_simplex, row_number, col_number) for each birth-death pair
+        // - here source_simplex and target_simplex are just the simplices that correspond to row_number and col_number
+        //   in the CSR submatrix
+        let generalized_matching_matrix = submatrix_umatch.generalized_matching_matrix_ref();
+        let birth_death_pairs = generalized_matching_matrix
+            .iter_index_pairs()
+            .map(|(row_number, col_number)| {
+                let source_simplex = source_unmatched_column_indices[*row_number].clone();
+                let target_simplex = target_matched_column_indices[*col_number].clone();
+                (source_simplex, target_simplex, *row_number, *col_number)
+            })
+            .filter(|(source_simplex, target_simplex, _row_number, _col_number)| {
+                source_simplex.filtration() < target_simplex.filtration()
+            })
+            .collect_vec();
+
+        // get the cycle representatives for the nonemtpy finite bars
+        let cycle_representatives_finite = birth_death_pairs
+            .iter()
+            .map(|(_source_simplex, _target_simplex, _row_number, col_number)| {
+
+                submatrix_umatch
+                    .source_comb()
+                    .column( col_number )
+                    .map(
+                        |(k, v)| 
+                        (target_matched_column_indices[k].clone(), v) // replace usize indices with the corresponding target simplices
+                    )
+                    .multiply_self_as_a_column_vector_with_matrix(
+                        target_boundary_matrix.clone()
+                    )             
+                    .collect_vec()      
+                // submatrix_umatch
+                //     .target_comb()
+                //     .column(row_number)  // look up the matched column of the target comb of the usize-indexed Umatch decomposition of the submatrix
+                //     .map(
+                //         |(k, v)| 
+                //         (source_unmatched_column_indices[k].clone(), v) // replace usize indices with the corresponding source simplices
+                //     )
+                //     .multiply_self_as_a_column_vector_with_matrix(
+                //         source_asymmetic_umatch.source_comb() // translate back into the basis of cycles from the source differential umatch decomposition
+                //     )
+            })
+            .collect_vec();
+
+
+        // get the essential simplices
+        let essential_simplices = source_differential_umatch.homology_indices();
+        // source_unmatched_column_indices
+        //     .iter()
+        //     .enumerate()
+        //     .filter(|(row_number, source_simplex)| {
+        //         generalized_matching_matrix.lacks_a_match_for_row_index( row_number )
+        //     })
+        //     .collect_vec();
+
+        // get cycle representatives for the infinite bars
+        let cycle_representatives_infinite = essential_simplices.iter().map(
+            |simplex|
+            source_differential_umatch
+                .differential_comb()
+                .column(simplex)
+        )
+        .collect_vec();
+        
+        // essential_simplices
+        //     .iter()
+        //     .map(|(row_number, source_simplex)| {
+        //         submatrix_umatch
+        //             .source_comb()
+        //             .column(row_number)
+        //             .map(
+        //                 |(k, v)| 
+        //                 (target_matched_column_indices[k].clone(), v) // replace usize indices with the corresponding target simplices
+        //             )
+        //             .multiply_self_as_a_column_vector_with_matrix(
+        //                 target_boundary_matrix.clone()
+        //             )                   
+        //     })
+        //     .collect_vec();
+
+        // ------------------------------------------------------------
+        // make dataframe
+        // ------------------------------------------------------------
+
+        let dict = PyDict::new(py);
+        dict.set_item( "id", 
+            ( 0 .. birth_death_pairs.len() ).collect_vec() )?;
+        dict.set_item( "dimension", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                source_simplex.dimension()
+        ).collect_vec() )?; 
+        dict.set_item( "interval_length", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                target_simplex.filtration().into_inner() - source_simplex.filtration().into_inner()
+        ).collect_vec() )?;         
+        dict.set_item( "birth_filtration", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                source_simplex.filtration().into_inner()
+        ).collect_vec() )?;  
+        dict.set_item( "death_filtration", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                target_simplex.filtration().into_inner()
+        ).collect_vec() )?;          
+        dict.set_item( "birth_simplex", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                source_simplex.vertices().clone()
+        ).collect_vec() )?;                                
+        dict.set_item( "death_simplex", 
+            birth_death_pairs.iter().map(
+                |(source_simplex,target_simplex,row_number,col_number)| 
+                target_simplex.vertices().clone()
+        ).collect_vec() )?;
+        dict.set_item( "cycle_representative", 
+            cycle_representatives_finite
+                .iter()
+                .map(|chain| chain.clone().into_dataframe_format(py).ok() )
+                .collect_vec() 
+        )?;
+        dict.set_item( "num_cycle_simplices", 
+            cycle_representatives_finite
+                .iter()
+                .map(|chain| chain.len() )
+                .collect_vec() 
+        )?;        
+
+        // convert dict to a pandas dataframe
+        let pandas = py.import("pandas")?;
+        pandas.call_method("DataFrame", ( dict, ), None)
+            .map(Into::into)
+    }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
   
 
 }
@@ -5430,7 +5668,6 @@ impl DifferentialUmatchVietorisRipsPython {
 
 
 
-
 }
 
 
@@ -5438,6 +5675,129 @@ impl DifferentialUmatchVietorisRipsPython {
 
 
 
+
+
+
+
+
+
+
+
+
+
+// ===============================================================================================
+// START:
+// A TEMPORARY HELPER FUNCTION -- WILL BE DEPRECATED ON NEXT RELEASE, AS A MORE ERGONOMIC VERSION
+// IS BEING INTRODUCED INTO oat_rust
+// ===============================================================================================
+
+/// Writes a submatrix to a [CsMat] in compressed sparse row format (CSR), wrapped in a [ReindexUsizeMatrix]
+/// 
+/// The user specifies the row and column indices of the submatrix by providing two sequences:
+/// one of row indices and one of column indices. 
+/// 
+/// The resulting matrix 
+/// - has indices of type `Self::RowIndex` and `Self::ColumnIndex`, because it is wrapped in a [ReindexUsizeMatrix]
+/// - inside the [ReindexUsizeMatrix] is a [CsMat] with `usize` indices, where the `k`th row corresponds to
+///   the `k`th element of the sequence of row indices, and the `k`th column corresponds to the `k`th element
+///   of the sequence of column indices.
+/// 
+/// The sequences 
+/// - Do not need to be sorted (see the example below).
+/// - Must contain no duplicates: a given index can appear at most once in each sequence.
+///   If a duplicate index is encountered in the sequence of row indices, then the function
+///   returns `Err( ( Some( duplicated_row_index ), None ) )`. If the row indices contain no duplicate
+///   but the column indices do, then `Err( ( None, Some( duplicated_column_index ) ) )` is returned.
+/// 
+/// # Example
+/// 
+/// ```
+/// use oat_rust::algebra::matrices::operations::MatrixOracleOperations;
+/// use oat_rust::algebra::matrices::types::vec_of_vec::sorted::VecOfVec;
+/// use sprs::CsMat;
+///
+/// // create a matrix
+/// let matrix = VecOfVec::new( vec![ 
+///     vec![ (0, 1.0), (1, 2.0), (2, 3.0) ], 
+///     vec![           (1, 4.0)           ] 
+/// ]).ok().unwrap();
+///
+/// // write a submatrix to CSR format
+/// let row_indices = vec![1, 0].into_iter();
+/// let column_indices = vec![0, 2].into_iter();
+/// let csr = (&matrix)
+///     .csr_for_submatrix( row_indices, column_indices )
+///     .ok().unwrap()
+///     .usize_matrix()
+///     .clone();
+///
+/// // write down what the submatrix *should* look like
+/// let expected_csr = CsMat::new(
+///     (2, 2),              // shape
+///     vec![ 0, 0, 2 ],    // indptr
+///     vec![ 0, 1 ],      // column indices
+///     vec![ 1.0, 3.0 ]      // coefficients
+/// );
+///
+/// // check that the submatrix looks right
+/// assert_eq!( csr.as_ref(), &expected_csr );
+/// ```
+pub fn csr_for_submatrix< Matrix >(
+    matrix: Matrix,
+    row_indices: impl IntoIterator<Item = Matrix::RowIndex>,
+    column_indices: impl IntoIterator<Item = Matrix::ColumnIndex>,
+) -> 
+    Result<
+        CsMat< Matrix::Coefficient >,
+        ( Option<Matrix::RowIndex>, Option<Matrix::ColumnIndex> ) // returns the first duplicated row or column index encountered, if any
+    >
+    where
+        Matrix:             Sized + MatrixOracle,
+        Matrix::RowIndex:     Hash + Eq,
+        Matrix::ColumnIndex:  Hash + Eq,
+{
+
+    // ensure sequences are bijective
+    let row_index_bijection = BijectiveSequence::from_iter(row_indices)
+        .map_err( |r| ( Some(r), None ) )?;
+    let column_index_bijection = BijectiveSequence::from_iter(column_indices)
+        .map_err( |c| ( None, Some(c) ) )?;
+
+    // extract row and column counts
+    let num_rows = row_index_bijection.len();
+    let num_columns = column_index_bijection.len();
+
+    // initialize data containers
+    let mut data = Vec::new();        
+    let mut indices = Vec::new(); // column indices
+    let mut indptr = Vec::with_capacity( num_rows + 1 );
+    indptr.push( 0 );        
+
+    // fill data containers
+    for row_index in row_index_bijection.vec_elements_in_order() {
+        for entry in matrix.row( &row_index ) {
+            if let Some( column_ordinal ) = column_index_bijection.ordinal_for_element( &entry.key() ) {
+                indices.push( column_ordinal );
+                data.push( entry.val() );
+            }                
+        }
+        indptr.push( indices.len() );
+    }        
+
+    // construct CsMat
+    Ok( 
+        CsMat::new( (num_rows, num_columns), indptr, indices, data )
+    )
+}
+
+
+
+
+// ===============================================================================================
+// END:
+// A TEMPORARY HELPER FUNCTION -- WILL BE DEPRECATED ON NEXT RELEASE, AS A MORE ERGONOMIC VERSION
+// IS BEING INTRODUCED INTO oat_rust
+// ===============================================================================================
 
 
 
